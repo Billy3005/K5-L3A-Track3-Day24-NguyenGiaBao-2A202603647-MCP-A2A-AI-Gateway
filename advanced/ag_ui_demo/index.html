@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Điều tra trực tiếp · AG-UI</title>
+<style>
+:root { font:15px system-ui,sans-serif; color:#192c40; background:#edf2f7 }
+* { box-sizing:border-box }
+main { width:min(1200px,100%); margin:auto; padding:30px 24px }
+h1 { font-size:clamp(28px,5vw,45px); margin:0 0 12px; letter-spacing:-.04em }
+h2 { font-size:18px; margin:0 0 12px }
+header { display:flex; justify-content:space-between; align-items:end; flex-wrap:wrap; gap:12px; border-bottom:2px solid #264865; padding-bottom:16px }
+form, label { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+select, input, button { font:inherit; padding:8px 10px; border:1px solid #8d9fb2; border-radius:5px }
+button { color:white; background:#1e5a72; border-color:#1e5a72; cursor:pointer }
+button:disabled { opacity:.6; cursor:wait }
+.columns { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr); gap:20px; margin-top:18px }
+.panel { min-width:0; background:white; border:1px solid #c3d1e0; padding:18px; border-radius:7px }
+.meta { margin:0 0 10px; color:#455d78 }
+#timeline,#chat { list-style:none; margin:0 0 14px; padding:0; max-height:470px; overflow:auto }
+#timeline li { border-left:2px solid #88a6bb; margin:4px 0; padding:4px 8px; overflow-wrap:anywhere }
+#timeline li.retry { background:#fff3d7; border-color:#a76919; color:#704000 }
+#chat li { margin:7px 0; border-left:3px solid #9eb6c8; padding:8px 9px; overflow-wrap:anywhere; background:#f0f5f9 }
+#chat li.user { margin-left:14px; border-color:#237173; background:#e9f5f2 }
+#ask input { flex:1; min-width:150px }
+#error { color:#9a202b }
+@media(max-width:780px) { .columns {grid-template-columns:1fr} main {padding:20px 14px} }
+</style>
+<main>
+<header><h1>Điều tra trực tiếp</h1>
+<form id="investigate">
+<label>Case <select id="case" aria-label="Case" required></select></label>
+<button id="start" disabled>Chạy điều tra</button>
+</form></header>
+<div class="columns">
+<section class="panel" aria-labelledby="timeline-title">
+<h2 id="timeline-title">Timeline agent</h2>
+<p class="meta" id="metrics" role="status">Chọn một case để bắt đầu.</p>
+<ol id="timeline"></ol>
+</section>
+<section class="panel" aria-labelledby="chat-title">
+<h2 id="chat-title">Hỏi về kết quả</h2>
+<p class="meta" id="assessment"></p>
+<ul id="chat" aria-live="polite"></ul>
+<form id="ask"><input id="question" aria-label="Câu hỏi" placeholder="Ví dụ: Hoàn bao nhiêu?" maxlength="500" required>
+<button id="send" disabled>Gửi</button></form>
+<p id="error" role="alert"></p>
+</section>
+</div>
+</main>
+<script>
+const el = id => document.getElementById(id);
+let threadId, state = {status:'idle',timeline:[],output:null,retries:0}, busy = false;
+const messages = new Map();
+const labels = {
+    case_received:'Nhận hồ sơ', task_assigned:'Giao việc', tool_result_consumed:'Đọc evidence',
+    handoff:'Bàn giao', policy_decided:'Áp chính sách', verification_completed:'Xác minh',
+    case_finalized:'Chốt hồ sơ', tool_retry:'Thử lại MCP'
+};
+function line(list, value, className) {
+    const li = document.createElement('li');
+    if (className) li.className = className;
+    li.textContent = value;
+    list.append(li);
+    return li;
+}
+function render() {
+    const status = {idle:'Chờ điều tra',running:'Đang điều tra',done:'Hoàn tất',error:'Gặp lỗi'};
+    el('metrics').textContent = (status[state.status] || 'Đang điều tra')
+        +' · '+state.timeline.length+' sự kiện · '+state.retries+' lần thử lại MCP';
+    const output = state.output;
+    el('assessment').textContent = output ? output.case_id+' · '+
+        output.assessment.primary_issue.replaceAll('_',' ')+' · '+
+        (output.assessment.confidence*100).toFixed(0)+'% tin cậy' : '';
+}
+function row(event) {
+    line(el('timeline'),[labels[event.event_type],event.actor,event.tool_name || event.decision_code]
+        .filter(Boolean).join(' · '),event.event_type === 'tool_retry' ? 'retry' : '');
+}
+function eventReceived(event) {
+    if (event.type === 'STATE_SNAPSHOT') {
+        state = event.snapshot;
+        el('timeline').replaceChildren();
+        for (const item of state.timeline) row(item);
+        render();
+    } else if (event.type === 'STATE_DELTA') {
+        for (const patch of event.delta) {
+            if (patch.op === 'add' && patch.path === '/timeline/-') {
+                state.timeline.push(patch.value); row(patch.value);
+            }
+            if (patch.op === 'replace' && ['/status','/output','/retries'].includes(patch.path))
+                state[patch.path.slice(1)] = patch.value;
+        }
+        render();
+    } else if (event.type === 'TEXT_MESSAGE_START') {
+        messages.set(event.messageId,line(el('chat'),''));
+    } else if (event.type === 'TEXT_MESSAGE_CONTENT') {
+        const bubble = messages.get(event.messageId);
+        if (bubble) bubble.textContent += event.delta;
+    } else if (event.type === 'TEXT_MESSAGE_END') {
+        messages.delete(event.messageId);
+    } else if (event.type === 'RUN_ERROR') {
+        throw new Error(event.message);
+    }
+}
+async function sendRun(run) {
+    const res = await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({threadId,runId:crypto.randomUUID(),tools:[],context:[],forwardedProps:{},...run})});
+    if (!res.ok) throw new Error((await res.json()).error || 'Yêu cầu bị từ chối.');
+    const reader = res.body.getReader(), decoder = new TextDecoder();
+    let buffer = '', finished = false;
+    try {
+        while (true) {
+            const chunk = await reader.read();
+            buffer += decoder.decode(chunk.value, {stream:!chunk.done});
+            const frames = buffer.split(/\r?\n\r?\n/);
+            buffer = frames.pop();
+            for (const frame of frames) {
+                const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:'))
+                    .map(line => line.slice(5).trimStart()).join('\n');
+                if (!data) continue;
+                const event = JSON.parse(data);
+                eventReceived(event);
+                if (event.type === 'RUN_FINISHED') finished = true;
+            }
+            if (chunk.done) break;
+        }
+        if (!finished) throw new Error('Kết nối đóng trước khi hoàn tất.');
+    } finally { await reader.cancel(); }
+}
+async function run(form, investigation) {
+    if (busy) return;
+    busy = true;
+    el('start').disabled = el('send').disabled = true;
+    el('error').textContent = '';
+    try { await sendRun(form); }
+    catch (err) {
+        el('error').textContent = err.message;
+        if (investigation) { state.status = 'error'; render(); }
+    } finally {
+        busy = false;
+        el('start').disabled = false;
+        el('send').disabled = !state.output;
+    }
+}
+el('investigate').addEventListener('submit',event => {
+    event.preventDefault();
+    if (busy) return;
+    threadId = crypto.randomUUID();
+    state.output = null;
+    el('chat').replaceChildren();
+    run({messages:[],state:{case_id:el('case').value}},true);
+});
+el('ask').addEventListener('submit',event => {
+    event.preventDefault();
+    const question = el('question').value.trim();
+    if (busy || !question || !state.output) return;
+    line(el('chat'),question,'user');
+    el('question').value = '';
+    run({messages:[{id:crypto.randomUUID(),role:'user',content:question}],state:{}},false);
+});
+(async () => {
+    try {
+        const response = await fetch('/cases');
+        if (!response.ok) throw new Error('Chưa tải được danh sách case.');
+        for (const id of (await response.json()).case_ids) el('case').add(new Option(id,id));
+        el('start').disabled = !el('case').value;
+    } catch (err) { el('error').textContent = err.message; }
+})();
+</script>
+</html>

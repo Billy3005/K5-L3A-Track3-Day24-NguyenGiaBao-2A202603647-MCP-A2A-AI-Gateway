@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bàn duyệt hồ sơ · MCP Apps</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#e8edf3; color:#163353; font:15px system-ui,sans-serif }
+main { width:min(1230px,100%); padding:24px; margin:auto }
+header { display:flex; gap:16px; align-items:center; justify-content:space-between; flex-wrap:wrap; margin-bottom:16px }
+strong { font-size:19px }
+label { display:flex; align-items:center; gap:10px }
+select { font:inherit; background:white; border:1px solid #8a9cae; border-radius:5px; padding:8px }
+iframe { display:block; width:100%; height:640px; border:0; border-radius:9px; background:#fff }
+</style>
+<main>
+<header><strong>Bàn duyệt hồ sơ · MCP Apps</strong>
+<label>Chọn case <select id="case" disabled></select></label></header>
+<p id="notice" role="status">Đang kết nối MCP…</p>
+<iframe title="Kết quả và timeline hồ sơ" sandbox="allow-scripts" id="view" hidden></iframe>
+</main>
+<script>
+const view = document.querySelector('#view'), picker = document.querySelector('#case');
+const notice = document.querySelector('#notice');
+let ready = false;
+function relay(message) { view.contentWindow.postMessage({jsonrpc:'2.0', ...message}, '*'); }
+async function callTool(name, args) {
+    const res = await fetch('/tool', {method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({name, arguments:args})});
+    const data = await res.json();
+    if (!res.ok || data.isError) throw new Error(data.error || data.content?.[0]?.text || 'Tool lỗi');
+    return data;
+}
+async function review() {
+    if (!ready || !picker.value) return;
+    const args = {case_id:picker.value};
+    relay({method:'ui/notifications/tool-input', params:{arguments:args}});
+    try {
+        const result = await callTool('review_case', args);
+        if (picker.value === args.case_id) relay({method:'ui/notifications/tool-result', params:result});
+    } catch (err) { notice.hidden = false; notice.textContent = err.message; }
+}
+addEventListener('message', async ({source, data}) => {
+    if (source !== view.contentWindow || data?.jsonrpc !== '2.0') return;
+    if (data.method === 'ui/initialize') {
+        relay({id:data.id, result:{protocolVersion:'2026-01-26',
+            hostInfo:{name:'Day 26 Review Host',version:'1.0.0'},
+            hostCapabilities:{serverTools:{}}, hostContext:{theme:'light'}}});
+    } else if (data.method === 'ui/notifications/initialized') {
+        ready = true;
+        picker.disabled = false;
+        review();
+    } else if (data.method === 'ui/notifications/size-changed') {
+        const height = Number(data.params?.height);
+        if (Number.isFinite(height)) view.style.height = Math.max(640, Math.min(1700,height + 8))+'px';
+    } else if (data.method === 'tools/call' && data.params?.name === 'flag_case') {
+        const args = data.params.arguments;
+        if (args?.case_id !== picker.value) {
+            relay({id:data.id,error:{code:-32602,message:'Case đã đổi.'}});
+            return;
+        }
+        try { relay({id:data.id,result:await callTool('flag_case', args)}); }
+        catch (err) { relay({id:data.id,error:{code:-32603,message:err.message}}); }
+    }
+});
+picker.addEventListener('change', review);
+(async () => {
+    try {
+        const res = await fetch('/initialize');
+        if (!res.ok) throw new Error('Host chưa kết nối được với MCP.');
+        const data = await res.json();
+        for (const id of data.cases) picker.add(new Option(id, id));
+        if (!data.cases.length) throw new Error('Chạy day26 run để tạo output trước khi duyệt.');
+        notice.hidden = true;
+        view.hidden = false;
+        view.srcdoc = data.html;
+    } catch (err) { notice.textContent = err.message; }
+})();
+</script>
+</html>
